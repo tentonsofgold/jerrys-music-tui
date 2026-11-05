@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	_ "path/filepath"
 	"strings"
+	"sync"
 
 	"charm.land/lipgloss/v2"
 	tea "github.com/charmbracelet/bubbletea"
@@ -92,6 +93,16 @@ var (
 			BorderForeground(lipgloss.Color("#ffcc00")).
 			Background(background).
 			Padding(1)
+	welcomeTitle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#5decff")).
+			Background(background).
+			Bold(true).
+			Align(lipgloss.Center)
+)
+
+var (
+	locker sync.Mutex
+	cmd    *exec.Cmd
 )
 
 func mpvControl(controls ...any) {
@@ -104,6 +115,17 @@ func mpvControl(controls ...any) {
 	json.NewEncoder(x).Encode(map[string]any{"command": controls})
 }
 
+func StopZeMusic() {
+	locker.Lock()
+	defer locker.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		cmd.Process.Kill()
+		cmd.Process.Wait()
+		cmd = nil
+	}
+}
+
 func PlayZeMusic(URL string) error {
 	play := exec.Command(
 		"mpv",
@@ -113,8 +135,14 @@ func PlayZeMusic(URL string) error {
 		"--no-config",
 		URL,
 	)
+	locker.Lock()
+	defer locker.Unlock()
 
-	return play.Run()
+	if err := play.Start(); err != nil {
+		return err
+	}
+	cmd = play
+	return nil
 }
 
 func (m SearchStruct) Init() tea.Cmd {
@@ -174,7 +202,7 @@ func YTMSearch(query string) ([]SearchResults, error) {
 	}
 	var songs []SearchResults
 	for _, y := range x.Tracks {
-		if len(songs) > 10 {
+		if len(songs) >= 10 {
 			break
 		}
 		artist := "NA"
@@ -317,18 +345,16 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case searchingStruct:
 		m.searching = false
+		m.welcome = true
 		if msg.err != nil {
 			m.songs = nil
+			m.err = msg.err.Error()
 		} else {
 			m.songs = msg.songs
 			m.cursor = 0
 			m.err = ""
 			if len(m.songs) > 0 {
 				ThumbnailImage(m.songs[0].Thumbnail, m.width, m.height)
-			}
-			if len(m.songs) > 0 {
-				ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
-
 			}
 		}
 
@@ -345,7 +371,9 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if strings.TrimSpace(m.query) != "" {
 					m.searchPanel = false
 					m.searching = true
+					return m, searchingFunc(m.query)
 				}
+				return m, nil
 			case "backspace":
 				if len(m.query) > 0 {
 					m.query = m.query[:len(m.query)-1]
@@ -417,7 +445,8 @@ func (m fakefunc) View() string {
 	if m.searching {
 		fakeBuilder.WriteString("Searching...")
 	} else if !m.welcome {
-		fakeBuilder.WriteString("Welcome to x TUI\n") //I have no idea what should I name it ytmtui sounds lame asf
+		innerwidth := max(m.width/2-4, 0)
+		fakeBuilder.WriteString(welcomeTitle.Width(innerwidth).Render("Jerry's Music TUI\n") + "\n\n")
 		fakeBuilder.WriteString("Press '/' to search\n")
 		fakeBuilder.WriteString("Press 'q' or 'ctrl+c' to quit the TUI\n")
 	} else if len(m.songs) == 0 {
@@ -463,5 +492,5 @@ func main() {
 	if _, err := x.Run(); err != nil {
 		fmt.Printf("Error: %v\n", err)
 	}
-	exec.Command("pkill", "-9", "mpv").Run()
+	StopZeMusic()
 }

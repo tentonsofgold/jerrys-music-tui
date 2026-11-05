@@ -20,9 +20,8 @@ import (
 	"github.com/disintegration/imaging"
 	"github.com/dolmen-go/kittyimg"
 	"github.com/raitonoberu/ytmusic"
+	"golang.org/x/sys/unix"
 )
-
-const infoPlacing = 25
 
 type SearchStruct struct {
 	input  string
@@ -227,6 +226,29 @@ func YTMSearch(query string) ([]SearchResults, error) {
 	return songs, nil
 }
 
+func GetWinSize() (int, int) {
+	winsize, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
+	if err != nil || winsize.Col == 0 || winsize.Row == 0 || winsize.Xpixel == 0 || winsize.Ypixel == 0 {
+		return 10, 20
+	}
+	return int(winsize.Xpixel / winsize.Col), int(winsize.Ypixel / winsize.Row)
+}
+
+func imagePlacing(terminalW, terminalH int) (px, cols, rows int) {
+	width, height := GetWinSize()
+	maxwidth := terminalW/2 - 6
+	maxheight := terminalH - 10
+
+	px = min(maxwidth*width, maxheight*height)
+	px = min(px, 300)
+	if px < 1 {
+		px = 1
+	}
+	cols = px / width
+	rows = (px/height - 1) / width
+	return
+}
+
 func ThumbnailImage(ImageURL string, Width, Height int) error {
 	if ImageURL == "" {
 		return fmt.Errorf("No image URL provided")
@@ -245,7 +267,8 @@ func ThumbnailImage(ImageURL string, Width, Height int) error {
 		return err
 	}
 
-	img = imaging.Fill(img, 400, 400, imaging.Center, imaging.Lanczos)
+	px, _, _ := imagePlacing(Width, Height)
+	img = imaging.Fill(img, px, px, imaging.Center, imaging.Lanczos)
 
 	var imagePosition bytes.Buffer
 	if err := kittyimg.Fprintln(&imagePosition, img); err != nil {
@@ -253,6 +276,7 @@ func ThumbnailImage(ImageURL string, Width, Height int) error {
 	}
 	row := 3
 	col := (Width / 2) + 4
+	fmt.Print("\033_Ga=d\033\\")
 	fmt.Print("\0337")
 	fmt.Printf("\033[%d;%dH", row, col)
 	_, _ = imagePosition.WriteTo(os.Stdout)
@@ -476,10 +500,11 @@ func (m fakefunc) View() string {
 		if Album == "" {
 			Album = "Unknown"
 		}
-		info = strings.Repeat("\n", infoPlacing) + fmt.Sprintf(
-			"Title:  %s\nArtist: %s\nAlbum: %s",
-			s.Title, s.Artist, Album,
-		)
+		_, cols, _ := imagePlacing(m.width, m.height)
+		padding := strings.Repeat(" ", cols+2)
+		text := fmt.Sprintf("%sTitle:  %s\n%sArtist: %s\n%sAlbum: %s",
+			padding, s.Title, padding, s.Title, padding, Album)
+		info = text
 	}
 
 	rightPanel := panelboxes.Width(m.width / 2).Height(m.height - 1).Render(info)

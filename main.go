@@ -14,9 +14,12 @@ import (
 	_ "path/filepath"
 	"strings"
 	"sync"
+	_ "time"
 
+	"charm.land/bubbles/v2/progress"
 	"charm.land/lipgloss/v2"
-	tea "github.com/charmbracelet/bubbletea"
+
+	tea "charm.land/bubbletea/v2"
 	"github.com/disintegration/imaging"
 	"github.com/dolmen-go/kittyimg"
 	"github.com/raitonoberu/ytmusic"
@@ -61,6 +64,7 @@ type fakefunc struct {
 	err           string
 	searching     bool
 	welcome       bool
+	progress      progress.Model
 }
 
 var (
@@ -97,6 +101,18 @@ var (
 			Background(background).
 			Bold(true).
 			Align(lipgloss.Center)
+
+	title = lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#ffcc00")).
+		Background(background).
+		Bold(true)
+
+	infoStyle = lipgloss.NewStyle().
+			Bold(true).
+			Background(background)
+	helpStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#626262")).
+			Render
 )
 
 var (
@@ -153,7 +169,7 @@ func (m SearchStruct) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.Height = msg.Height
 		m.Width = msg.Width
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
@@ -169,15 +185,15 @@ func (m SearchStruct) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			keys := msg.String()
 			if keys == "space" {
 				m.input += " "
-			} else if len(msg.Runes) > 0 {
-				m.input += string(msg.Runes)
+			} else if len(msg.Text) > 0 {
+				m.input += string(msg.Text)
 			}
 		}
 	}
 	return m, nil
 }
 
-func (m SearchStruct) View() string {
+func (m SearchStruct) View() tea.View {
 
 	var box = lipgloss.NewStyle().
 		Height(m.Height).
@@ -191,7 +207,7 @@ func (m SearchStruct) View() string {
 	var s strings.Builder
 	s.WriteString("What song do you want to listen?\n")
 	s.WriteString(m.input)
-	return box.Render(s.String())
+	return tea.NewView(box.Render(s.String()))
 }
 
 func YTMSearch(query string) ([]SearchResults, error) {
@@ -315,7 +331,7 @@ func (m SongPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m SongPicker) View() string {
+func (m SongPicker) View() tea.View {
 	var box = lipgloss.NewStyle().
 		Height(m.height).
 		Width(m.width).
@@ -344,7 +360,7 @@ func (m SongPicker) View() string {
 		}
 
 	}
-	return box.Render(s.String())
+	return tea.NewView(box.Render(s.String()))
 }
 
 func (m fakefunc) Init() tea.Cmd {
@@ -364,6 +380,13 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.width = msg.Width
 
+		maxwidth := m.width/2 - 10
+
+		m.progress.SetWidth(m.width/2 - 10)
+		if m.progress.Width() > maxwidth {
+			m.progress.SetWidth(maxwidth)
+		}
+
 		if len(m.songs) > 0 {
 			ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
 		}
@@ -382,7 +405,7 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
@@ -407,8 +430,8 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.query += " "
 				return m, nil
 			default:
-				if len(msg.Runes) > 0 {
-					m.query += string(msg.Runes)
+				if len(msg.Text) > 0 {
+					m.query += string(msg.Text)
 				}
 				return m, nil
 			}
@@ -454,7 +477,7 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m fakefunc) View() string {
+func (m fakefunc) View() tea.View {
 
 	searchboxActive := searchingboxes
 	cont := "Search: " + m.query
@@ -471,8 +494,8 @@ func (m fakefunc) View() string {
 	} else if !m.welcome {
 		innerwidth := max(m.width/2-4, 0)
 		fakeBuilder.WriteString(welcomeTitle.Width(innerwidth).Render("Jerry's Music TUI\n") + "\n\n")
-		fakeBuilder.WriteString("Press '/' to search\n")
-		fakeBuilder.WriteString("Press 'q' or 'ctrl+c' to quit the TUI\n")
+		fakeBuilder.WriteString(title.Render("Press '/' to search") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'q' or 'ctrl+c' to quit the TUI") + "\n")
 	} else if len(m.songs) == 0 {
 		fakeBuilder.WriteString("No results")
 	} else {
@@ -502,18 +525,24 @@ func (m fakefunc) View() string {
 		}
 		_, cols, _ := imagePlacing(m.width, m.height)
 		padding := strings.Repeat(" ", cols+2)
-		text := fmt.Sprintf("%sTitle:  %s\n%sArtist: %s\n%sAlbum: %s",
-			padding, s.Title, padding, s.Title, padding, Album)
+		text := fmt.Sprintf("%s%s\n%s%s\n%s%s",
+			padding, infoStyle.Render("Title :"+s.Title),
+			padding, infoStyle.Render("Artist :"+s.Artist),
+			padding, infoStyle.Render(""+Album),
+		)
 		info = text
 	}
 
 	rightPanel := panelboxes.Width(m.width / 2).Height(m.height - 1).Render(info)
 
-	return lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
+	everything := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
+	x := tea.NewView(everything)
+	x.AltScreen = true
+	return x
 }
 
 func main() {
-	x := tea.NewProgram(fakefunc{}, tea.WithAltScreen())
+	x := tea.NewProgram(fakefunc{})
 	if _, err := x.Run(); err != nil {
 		fmt.Printf("Error: %v\n", err)
 	}

@@ -14,17 +14,20 @@ import (
 	_ "path/filepath"
 	"strings"
 	"sync"
-	_ "time"
-
-	"charm.land/bubbles/v2/progress"
-	"charm.land/lipgloss/v2"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/disintegration/imaging"
 	"github.com/dolmen-go/kittyimg"
 	"github.com/raitonoberu/ytmusic"
 	"golang.org/x/sys/unix"
 )
+
+type mpvTime struct {
+	Data  float64 `json:"data"`
+	Error string  `json:"error"`
+}
 
 type SearchStruct struct {
 	input  string
@@ -64,13 +67,18 @@ type fakefunc struct {
 	err           string
 	searching     bool
 	welcome       bool
-	progress      progress.Model
+	isitplaying   bool
+	whatisplaying string
+	whatsthename  string
 }
+
+type tickMsg time.Time
 
 var (
 	background = lipgloss.Color("#000001")
-	selected   = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#f752cd")).
+
+	selected = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#5decff")).
 			Bold(true).
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("220")).
@@ -110,6 +118,7 @@ var (
 	infoStyle = lipgloss.NewStyle().
 			Bold(true).
 			Background(background)
+
 	helpStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#626262")).
 			Render
@@ -130,6 +139,41 @@ func mpvControl(controls ...any) {
 	json.NewEncoder(x).Encode(map[string]any{"command": controls})
 }
 
+func turnintoreadeabletime(totaltime float64) (int, int) {
+	total := int(totaltime)
+	mins := total / 60
+	seconds := total % 60
+	return mins, seconds
+}
+
+func getMpv() (int, int, int, int, bool) {
+	x, y := net.Dial("unix", "/tmp/mpv-socket")
+	if y != nil {
+		return 0, 0, 0, 0, false
+	}
+	defer x.Close()
+
+	if err := json.NewEncoder(x).Encode(map[string]any{"command": []string{"get_property", "duration"}}); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	var duration mpvTime
+	if err := json.NewDecoder(x).Decode(&duration); err != nil {
+		return 0, 0, 0, 0, false
+	}
+
+	durMin, durSec := turnintoreadeabletime(duration.Data)
+	if err := json.NewEncoder(x).Encode(map[string]any{"command": []string{"get_property", "time-pos"}}); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	var postime mpvTime
+	if err := json.NewDecoder(x).Decode(&postime); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	postMin, posSec := turnintoreadeabletime(postime.Data)
+
+	return durMin, durSec, postMin, posSec, true
+}
+
 func StopZeMusic() {
 	locker.Lock()
 	defer locker.Unlock()
@@ -142,6 +186,7 @@ func StopZeMusic() {
 }
 
 func PlayZeMusic(URL string) error {
+	_ = os.Remove("/tmp/mpv-socket")
 	play := exec.Command(
 		"mpv",
 		"--no-terminal",
@@ -178,8 +223,9 @@ func (m SearchStruct) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case "backspace":
-			if len(m.input) > 0 {
-				m.input = m.input[:len(m.input)-1]
+			deleteutf8 := []rune(m.input)
+			if len(deleteutf8) > 0 {
+				m.input = string(deleteutf8[:len(deleteutf8)-1])
 			}
 		default:
 			keys := msg.String()
@@ -252,16 +298,16 @@ func GetWinSize() (int, int) {
 
 func imagePlacing(terminalW, terminalH int) (px, cols, rows int) {
 	width, height := GetWinSize()
-	maxwidth := terminalW/2 - 6
+	maxwidth := terminalW/4 - 6
 	maxheight := terminalH - 10
 
 	px = min(maxwidth*width, maxheight*height)
-	px = min(px, 300)
+	px = min(px, 400)
 	if px < 1 {
 		px = 1
 	}
 	cols = px / width
-	rows = (px/height - 1) / width
+	rows = px / height
 	return
 }
 
@@ -269,7 +315,8 @@ func ThumbnailImage(ImageURL string, Width, Height int) error {
 	if ImageURL == "" {
 		return fmt.Errorf("No image URL provided")
 	}
-	x, err := http.Get(ImageURL)
+	y := http.Client{Timeout: 3 * time.Second}
+	x, err := y.Get(ImageURL)
 	if err != nil {
 		return err
 	}
@@ -363,8 +410,14 @@ func (m SongPicker) View() tea.View {
 	return tea.NewView(box.Render(s.String()))
 }
 
+func tickCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
+}
+
 func (m fakefunc) Init() tea.Cmd {
-	return nil
+	return tickCmd()
 }
 
 func searchingFunc(q string) tea.Cmd {
@@ -376,19 +429,14 @@ func searchingFunc(q string) tea.Cmd {
 
 func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tickMsg:
+		return m, tickCmd()
 	case tea.WindowSizeMsg:
 		m.height = msg.Height
 		m.width = msg.Width
 
-		maxwidth := m.width/2 - 10
-
-		m.progress.SetWidth(m.width/2 - 10)
-		if m.progress.Width() > maxwidth {
-			m.progress.SetWidth(maxwidth)
-		}
-
 		if len(m.songs) > 0 {
-			ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
+			go ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
 		}
 	case searchingStruct:
 		m.searching = false
@@ -401,7 +449,7 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cursor = 0
 			m.err = ""
 			if len(m.songs) > 0 {
-				ThumbnailImage(m.songs[0].Thumbnail, m.width, m.height)
+				go ThumbnailImage(m.songs[0].Thumbnail, m.width, m.height)
 			}
 		}
 
@@ -422,8 +470,9 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case "backspace":
-				if len(m.query) > 0 {
-					m.query = m.query[:len(m.query)-1]
+				deleteutf8 := []rune(m.query)
+				if len(deleteutf8) > 0 {
+					m.query = string(deleteutf8[:len(deleteutf8)-1])
 				}
 				return m, nil
 			case "space":
@@ -458,19 +507,25 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor--
 			}
 			if len(m.songs) > 0 {
-				ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
+				go ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
 			}
 		case "down", "j":
 			if len(m.songs) > 0 && m.cursor < len(m.songs)-1 {
 				m.cursor++
 			}
 			if len(m.songs) > 0 {
-				ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
+				go ThumbnailImage(m.songs[m.cursor].Thumbnail, m.width, m.height)
 			}
 		case "enter", "p":
+			_ = os.Remove("/tmp/mpv-socket")
+			StopZeMusic()
 			if len(m.songs) > 0 && m.cursor >= 0 && m.cursor < len(m.songs) {
+				selected := m.songs[m.cursor]
+				m.whatisplaying = selected.SongID
+				m.whatsthename = selected.Title
 				VideoURL := "https://www.youtube.com/watch?v=" + m.songs[m.cursor].SongID
 				go PlayZeMusic(VideoURL)
+				m.isitplaying = true
 			}
 		}
 	}
@@ -500,12 +555,14 @@ func (m fakefunc) View() tea.View {
 		fakeBuilder.WriteString("No results")
 	} else {
 		for x, y := range m.songs {
-			cursor := "  "
+			title := y.Title
+			if len(y.Title) > 40 {
+				title = title[:40] + "..."
+			}
 			if m.cursor == x {
-				cursor = "> "
-				fakeBuilder.WriteString(selected.Render(fmt.Sprintf("%d", x+1), cursor+y.Title) + "\n")
+				fakeBuilder.WriteString(selected.Render(fmt.Sprintf("%d", x+1), title) + "\n")
 			} else {
-				fakeBuilder.WriteString(nonselected.Render(fmt.Sprintf("%d", x+1), cursor+y.Title) + "\n")
+				fakeBuilder.WriteString(nonselected.Render(fmt.Sprintf("%d", x+1), title) + "\n")
 			}
 		}
 	}
@@ -523,25 +580,59 @@ func (m fakefunc) View() tea.View {
 		if Album == "" {
 			Album = "Unknown"
 		}
-		_, cols, _ := imagePlacing(m.width, m.height)
-		padding := strings.Repeat(" ", cols+2)
-		text := fmt.Sprintf("%s%s\n%s%s\n%s%s",
-			padding, infoStyle.Render("Title :"+s.Title),
-			padding, infoStyle.Render("Artist :"+s.Artist),
-			padding, infoStyle.Render(""+Album),
+
+		timeStr := ""
+		if m.isitplaying && m.songs[m.cursor].SongID == m.whatisplaying {
+			durMin, durSec, postMin, posSec, bool := getMpv()
+			if !bool {
+				m.isitplaying = false
+				timeStr = " "
+			} else if durMin > 0 || durSec > 0 {
+				timeStr = fmt.Sprintf("%02d:%02d / %02d:%02d", postMin, posSec, durMin, durSec)
+			} else {
+				timeStr = "Loading..."
+			}
+		} else if m.isitplaying && m.songs[m.cursor].SongID != m.whatisplaying {
+			durMin, durSec, postMin, posSec, bool := getMpv()
+			whatisplaying := ""
+			whatisplaying = m.whatsthename
+			timeStr = fmt.Sprintf("Playing %s : %02d:%02d / %02d:%02d", whatisplaying, postMin, posSec, durMin, durSec)
+			if !bool {
+				m.isitplaying = false
+				timeStr = ""
+			}
+		}
+
+		text := fmt.Sprintf("Title : %s\n\nArtist : %s\n\nAlbum : %s\n\n%s",
+			infoStyle.Render(s.Title),
+			infoStyle.Render(s.Artist),
+			infoStyle.Render(Album),
+			infoStyle.Render(timeStr),
 		)
 		info = text
 	}
 
-	rightPanel := panelboxes.Width(m.width / 2).Height(m.height - 1).Render(info)
+	image := panelboxes.Width(m.width / 4).
+		Height(m.height / 2).
+		Render("")
+	infos := panelboxes.Width(m.width / 4).
+		Height(m.height / 2).
+		Render(infoStyle.Render(info))
 
-	everything := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
+	rightTopPanel := lipgloss.JoinHorizontal(lipgloss.Left, image, infos)
+	rightBottomPanel := panelboxes.Width(m.width - lipgloss.Width(rightTopPanel)).Height(m.height - lipgloss.Height(rightTopPanel)).Render("")
+
+	rightside := lipgloss.JoinVertical(lipgloss.Top, rightTopPanel, rightBottomPanel)
+
+	everything := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightside)
 	x := tea.NewView(everything)
 	x.AltScreen = true
+	x.MouseMode = tea.MouseModeCellMotion
 	return x
 }
 
 func main() {
+	_ = os.Remove("/tmp/mpv-socket")
 	x := tea.NewProgram(fakefunc{})
 	if _, err := x.Run(); err != nil {
 		fmt.Printf("Error: %v\n", err)

@@ -18,6 +18,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/atotto/clipboard"
 	"github.com/disintegration/imaging"
 	"github.com/dolmen-go/kittyimg"
 	"github.com/raitonoberu/ytmusic"
@@ -70,6 +71,9 @@ type fakefunc struct {
 	isitplaying   bool
 	whatisplaying string
 	whatsthename  string
+	pasued        bool
+	cursorinmenu  int
+	looping       bool
 }
 
 type tickMsg time.Time
@@ -485,9 +489,67 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if m.focusedWindow == 1 {
+			switch msg.String() {
+			case "up", "k":
+				if m.cursorinmenu > 0 {
+					m.cursorinmenu--
+				}
+				return m, nil
+			case "down", "j":
+				if m.cursorinmenu < 3 {
+					m.cursorinmenu++
+				}
+				return m, nil
+			case "enter":
+				url := ""
+				if m.whatisplaying != "" {
+					url = "https://www.youtube.com/watch?v=" + m.whatisplaying
+				} else if len(m.songs) > 0 {
+					url = "https://www.youtube.com/watch?v=" + m.songs[m.cursor].SongID
+				}
+				switch m.cursorinmenu {
+				case 0:
+					if m.isitplaying {
+						mpvControl("cycle", "pause")
+						m.pasued = !m.pasued
+					} else if len(m.songs) > 0 {
+						StopZeMusic()
+						s := m.songs[m.cursor]
+						m.whatisplaying = s.SongID
+						m.whatsthename = s.Title
+						go PlayZeMusic("https://www.youtube.com/watch?v=" + s.SongID)
+						m.isitplaying = true
+						m.pasued = false
+						m.looping = false
+					}
+				case 1:
+					if m.isitplaying {
+						m.looping = !m.looping
+						if m.looping {
+							mpvControl("set_property", "loop-file", "inf")
+						} else {
+							mpvControl("set_property", "loop-file", "no")
+						}
+					}
+				case 2:
+					if url != "" {
+						clipboard.WriteAll(url)
+					}
+				case 3:
+					if url != "" {
+						_ = exec.Command("xdg-open", url).Start()
+					}
+				}
+				return m, nil
+			}
+		}
 		switch msg.String() {
 		case " ", "space":
-			mpvControl("cycle", "pause")
+			if m.isitplaying {
+				mpvControl("cycle", "pause")
+				m.pasued = !m.pasued
+			}
 		case "right":
 			mpvControl("seek", 5, "exact")
 		case "left":
@@ -501,7 +563,7 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.searchPanel = true
 			return m, nil
 		case "tab":
-			m.focusedWindow = (m.focusedWindow + 1) % 3
+			m.focusedWindow = (m.focusedWindow + 1) % 2
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--
@@ -526,6 +588,10 @@ func (m fakefunc) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				VideoURL := "https://www.youtube.com/watch?v=" + m.songs[m.cursor].SongID
 				go PlayZeMusic(VideoURL)
 				m.isitplaying = true
+				m.pasued = false
+				m.looping = false
+				m.focusedWindow = 1
+				m.cursorinmenu = 0
 			}
 		}
 	}
@@ -550,7 +616,14 @@ func (m fakefunc) View() tea.View {
 		innerwidth := max(m.width/2-4, 0)
 		fakeBuilder.WriteString(welcomeTitle.Width(innerwidth).Render("Jerry's Music TUI\n") + "\n\n")
 		fakeBuilder.WriteString(title.Render("Press '/' to search") + "\n")
-		fakeBuilder.WriteString(title.Render("Press 'q' or 'ctrl+c' to quit the TUI") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'up arrow/k' or 'down arrow/j' to navigate") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'Enter/p' to play selected song") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'Space' to pause/resume") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'left arrow/right arrow' to seek backward/forward 5 seconds") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'm' to mute/unmute") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'Tab' to switch between song list and menu") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'Enter' in menu to select an action") + "\n")
+		fakeBuilder.WriteString(title.Render("Press 'q' or 'Ctrl+C' to quit the TUI") + "\n")
 	} else if len(m.songs) == 0 {
 		fakeBuilder.WriteString("No results")
 	} else {
@@ -559,7 +632,7 @@ func (m fakefunc) View() tea.View {
 			if len(y.Title) > 40 {
 				title = title[:40] + "..."
 			}
-			if m.cursor == x {
+			if m.cursor == x && m.focusedWindow == 0 {
 				fakeBuilder.WriteString(selected.Render(fmt.Sprintf("%d", x+1), title) + "\n")
 			} else {
 				fakeBuilder.WriteString(nonselected.Render(fmt.Sprintf("%d", x+1), title) + "\n")
@@ -615,11 +688,49 @@ func (m fakefunc) View() tea.View {
 	image := panelboxes.Width(m.width / 4).
 		Height(m.height / 2).
 		Render("")
-	infos := panelboxes.Width(m.width / 4).
-		Height(m.height / 2).
-		Render(infoStyle.Render(info))
+
+	playorpause := "Play"
+	if m.isitplaying {
+		playorpause = "Pause"
+		if m.pasued {
+			playorpause = "Resume"
+		}
+	}
+	toloop := "Play in loop"
+	if m.looping {
+		toloop = "Play in loop"
+	}
+	items := []string{playorpause, toloop, "Copy URL", "Open in browser"}
+
+	var menu strings.Builder
+	if len(m.songs) > 0 {
+		for i, item := range items {
+			if m.focusedWindow == 1 && m.cursorinmenu == i {
+				menu.WriteString(selected.Width(m.width/4-4).Render(item) + "\n")
+			} else {
+				menu.WriteString(nonselected.Background(background).Width(m.width/4-4).Render(item) + "\n")
+			}
+		}
+	}
+	status := ""
+	if m.pasued {
+		status += "[PAUSED]\n"
+	}
+	if m.looping {
+		status += "[LOOPING]\n"
+	}
+	w := m.width/4 - 4 - lipgloss.Width(menu.String())
+	if w < 10 {
+		w = 10
+	}
+	statuspart := lipgloss.NewStyle().Background(background).Width(w).Align(lipgloss.Right).Render(status)
+
+	toppestright := panelboxes.Width(m.width / 4).Height(m.height / 4).Render(infoStyle.Render(info))
+	selection := panelboxes.Width(m.width / 4).Height(m.height / 4).Render(lipgloss.JoinHorizontal(lipgloss.Top, menu.String(), statuspart))
+	infos := lipgloss.JoinVertical(lipgloss.Left, toppestright, selection)
 
 	rightTopPanel := lipgloss.JoinHorizontal(lipgloss.Left, image, infos)
+
 	rightBottomPanel := panelboxes.Width(m.width - lipgloss.Width(rightTopPanel)).Height(m.height - lipgloss.Height(rightTopPanel)).Render("")
 
 	rightside := lipgloss.JoinVertical(lipgloss.Top, rightTopPanel, rightBottomPanel)

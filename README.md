@@ -2,6 +2,7 @@
 
 > [!WARNING]
 > This project is still under development
+> 
 > The final product may look or behave differently from the current version
 
 A terminal music player for YouTube Music. Search for a song, browse the results with album art right in your terminal, and play it through `mpv`

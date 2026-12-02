@@ -1,4 +1,4 @@
-module jerrysmusictui
+module github.com/tentonsofgold/jerrys-music-tui
 
 go 1.27.3
 
